@@ -1,239 +1,328 @@
 
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import {
   View,
   Text,
   TouchableOpacity,
-  FlatList,
   StyleSheet,
-  SafeAreaView,
-  StatusBar,
-  ActivityIndicator,
+  ScrollView,
   Alert,
+  ActivityIndicator,
+  Platform,
 } from "react-native";
 
-import * as MediaLibrary from "expo-media-library";
+import * as ImagePicker from "expo-image-picker";
 import { VideoView, useVideoPlayer } from "expo-video";
 
 const BG = "#0B0B12";
 const CARD = "#171722";
 const PURPLE = "#A855F7";
 const WHITE = "#FFFFFF";
-const MUTED = "#888899";
+const MUTED = "#9999AA";
 
 export default function App() {
-  const [videos, setVideos] = useState([]);
-  const [selectedVideo, setSelectedVideo] = useState(null);
+  const [videoUri, setVideoUri] = useState(null);
+  const [duration, setDuration] = useState(0);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [trimStart, setTrimStart] = useState(0);
+  const [trimEnd, setTrimEnd] = useState(0);
   const [loading, setLoading] = useState(false);
-  const [permission, setPermission] = useState(false);
+  const [playing, setPlaying] = useState(false);
 
-  const player = useVideoPlayer(null, (player) => {
-    player.loop = false;
+  const importing = useRef(false);
+
+  const player = useVideoPlayer(null, (p) => {
+    p.timeUpdateEventInterval = 0.25;
   });
 
-  const loadVideos = useCallback(async () => {
-    try {
-      setLoading(true);
+  useEffect(() => {
+    const timeSub = player.addListener("timeUpdate", (event) => {
+      setCurrentTime(event.currentTime || 0);
+    });
 
-      const result =
-        await MediaLibrary.requestPermissionsAsync(
-          false,
-          ["video"]
-        );
+    const sourceSub = player.addListener("sourceLoad", (event) => {
+      const d = event.duration || 0;
+      setDuration(d);
+      setTrimStart(0);
+      setTrimEnd(d);
+      setCurrentTime(0);
+      setLoading(false);
+    });
 
-      if (!result.granted) {
-        setPermission(false);
+    const statusSub = player.addListener("statusChange", (event) => {
+      if (event.status === "error") {
+        setLoading(false);
         Alert.alert(
-          "Permission Required",
-          "Allow FLEXO to access your phone's video gallery in Android settings."
+          "Video Error",
+          "FLEXO could not load this video. Try another file."
         );
+      }
+    });
+
+    return () => {
+      timeSub.remove();
+      sourceSub.remove();
+      statusSub.remove();
+    };
+  }, [player]);
+
+  const formatTime = (seconds) => {
+    const total = Math.max(0, Math.floor(seconds || 0));
+    const minutes = Math.floor(total / 60);
+    const secs = total % 60;
+    return `${minutes}:${secs.toString().padStart(2, "0")}`;
+  };
+
+  const importVideo = async () => {
+    if (importing.current) return;
+
+    importing.current = true;
+    setLoading(true);
+
+    try {
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ["videos"],
+        allowsEditing: false,
+        quality: 1,
+        legacy: Platform.OS === "android",
+      });
+
+      if (result.canceled || !result.assets?.length) {
+        setLoading(false);
         return;
       }
 
-      setPermission(true);
+      const asset = result.assets[0];
 
-      const assets = await MediaLibrary.getAssetsAsync({
-        mediaType: MediaLibrary.MediaType.video,
-        first: 100,
-        sortBy: [MediaLibrary.SortBy.creationTime],
-      });
+      if (!asset.uri) {
+        throw new Error("The selected video has no URI.");
+      }
 
-      setVideos(assets.assets);
+      setVideoUri(asset.uri);
+      setCurrentTime(0);
+      setPlaying(false);
+
+      player.pause();
+      player.replace({ uri: asset.uri });
+
+      setDuration(asset.duration ? asset.duration / 1000 : 0);
+      setTrimStart(0);
+      setTrimEnd(asset.duration ? asset.duration / 1000 : 0);
     } catch (error) {
       Alert.alert(
-        "Gallery Error",
-        "Could not load your videos. Please try again."
+        "Import Error",
+        error?.message || "Could not import this video."
       );
     } finally {
       setLoading(false);
+      importing.current = false;
     }
-  }, []);
-
-  useEffect(() => {
-    loadVideos();
-  }, [loadVideos]);
-
-  useEffect(() => {
-    if (selectedVideo) {
-      player.replace(selectedVideo.uri);
-      player.play();
-    }
-  }, [selectedVideo, player]);
-
-  const formatTime = (seconds) => {
-    const s = Math.floor(seconds || 0);
-    const m = Math.floor(s / 60);
-    const sec = s % 60;
-
-    return `${m}:${sec.toString().padStart(2, "0")}`;
   };
 
-  const renderVideo = ({ item }) => (
-    <TouchableOpacity
-      style={styles.videoCard}
-      onPress={() => setSelectedVideo(item)}
-    >
-      <View style={styles.videoIcon}>
-        <Text style={styles.playIcon}>▶</Text>
-      </View>
+  const togglePlayback = () => {
+    if (!videoUri) return;
 
-      <View style={styles.videoInfo}>
-        <Text style={styles.videoTitle} numberOfLines={1}>
-          {item.filename || "My Video"}
-        </Text>
+    if (playing) {
+      player.pause();
+      setPlaying(false);
+    } else {
+      player.play();
+      setPlaying(true);
+    }
+  };
 
-        <Text style={styles.videoDetails}>
-          {formatTime(item.duration)} • Video
-        </Text>
-      </View>
+  const seek = (seconds) => {
+    if (!videoUri) return;
+    const next = Math.max(0, Math.min(duration, currentTime + seconds));
+    player.currentTime = next;
+    setCurrentTime(next);
+  };
 
-      <Text style={styles.arrow}>›</Text>
-    </TouchableOpacity>
-  );
+  const markStart = () => {
+    const next = Math.min(currentTime, trimEnd);
+    setTrimStart(next);
+  };
+
+  const markEnd = () => {
+    const next = Math.max(currentTime, trimStart);
+    setTrimEnd(next);
+  };
+
+  const resetTrim = () => {
+    setTrimStart(0);
+    setTrimEnd(duration);
+  };
+
+  const removeVideo = () => {
+    player.pause();
+    setVideoUri(null);
+    setDuration(0);
+    setCurrentTime(0);
+    setTrimStart(0);
+    setTrimEnd(0);
+    setPlaying(false);
+  };
+
+  const selectedDuration = Math.max(0, trimEnd - trimStart);
 
   return (
-    <SafeAreaView style={styles.container}>
-      <StatusBar
-        backgroundColor={BG}
-        barStyle="light-content"
-      />
-
+    <View style={styles.container}>
       <View style={styles.header}>
-        <Text style={styles.logo}>
-          FLEX<Text style={{ color: PURPLE }}>O</Text>
-        </Text>
-
-        <Text style={styles.subtitle}>
-          YOUR VIDEO STUDIO
-        </Text>
+        <Text style={styles.logo}>FLEXO</Text>
+        <Text style={styles.subtitle}>VIDEO STUDIO</Text>
       </View>
 
-      {selectedVideo ? (
-        <View style={styles.playerContainer}>
+      <ScrollView
+        contentContainerStyle={styles.content}
+        showsVerticalScrollIndicator={false}
+      >
+        <View style={styles.card}>
+          <Text style={styles.sectionTitle}>VIDEO PREVIEW</Text>
+
+          <View style={styles.preview}>
+            {videoUri ? (
+              <VideoView
+                player={player}
+                style={styles.video}
+                nativeControls
+                contentFit="contain"
+              />
+            ) : (
+              <View style={styles.empty}>
+                <Text style={styles.videoIcon}>▶</Text>
+                <Text style={styles.emptyTitle}>No Video Selected</Text>
+                <Text style={styles.emptyText}>
+                  Import a video to start editing
+                </Text>
+              </View>
+            )}
+
+            {loading && (
+              <View style={styles.loadingOverlay}>
+                <ActivityIndicator size="large" color={PURPLE} />
+                <Text style={styles.loadingText}>Loading Video...</Text>
+              </View>
+            )}
+          </View>
+
           <TouchableOpacity
-            style={styles.backButton}
-            onPress={() => {
-              player.pause();
-              setSelectedVideo(null);
-            }}
+            style={styles.primaryButton}
+            onPress={importVideo}
+            disabled={loading}
           >
-            <Text style={styles.backText}>
-              ‹  BACK TO GALLERY
+            <Text style={styles.primaryText}>
+              {videoUri ? "+ Replace Video" : "+ Import Video"}
             </Text>
           </TouchableOpacity>
 
-          <VideoView
-            player={player}
-            style={styles.player}
-            nativeControls
-            contentFit="contain"
-          />
-
-          <Text style={styles.selectedTitle}>
-            {selectedVideo.filename}
-          </Text>
-
-          <Text style={styles.playerSubtitle}>
-            Ready for editing in FLEXO
-          </Text>
+          {videoUri && (
+            <TouchableOpacity
+              style={styles.secondaryButton}
+              onPress={removeVideo}
+            >
+              <Text style={styles.secondaryText}>Remove Video</Text>
+            </TouchableOpacity>
+          )}
         </View>
-      ) : (
-        <>
-          <View style={styles.welcome}>
-            <Text style={styles.welcomeTitle}>
-              Your Videos
-            </Text>
 
-            <Text style={styles.welcomeSubtitle}>
-              Choose a video from your phone to get started.
-            </Text>
+        <View style={styles.card}>
+          <Text style={styles.sectionTitle}>PLAYBACK CONTROLS</Text>
+
+          <View style={styles.timeRow}>
+            <Text style={styles.timeText}>{formatTime(currentTime)}</Text>
+            <Text style={styles.timeText}>{formatTime(duration)}</Text>
           </View>
 
-          <View style={styles.galleryHeader}>
-            <Text style={styles.sectionTitle}>
-              PHONE GALLERY
-            </Text>
+          <View style={styles.controls}>
+            <TouchableOpacity
+              style={styles.controlButton}
+              onPress={() => seek(-5)}
+              disabled={!videoUri}
+            >
+              <Text style={styles.controlText}>-5s</Text>
+            </TouchableOpacity>
 
-            <TouchableOpacity onPress={loadVideos}>
-              <Text style={styles.refresh}>↻ Refresh</Text>
+            <TouchableOpacity
+              style={styles.playButton}
+              onPress={togglePlayback}
+              disabled={!videoUri}
+            >
+              <Text style={styles.playText}>
+                {playing ? "Ⅱ PAUSE" : "▶ PLAY"}
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={styles.controlButton}
+              onPress={() => seek(5)}
+              disabled={!videoUri}
+            >
+              <Text style={styles.controlText}>+5s</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+
+        <View style={styles.card}>
+          <Text style={styles.sectionTitle}>TRIM EDITOR</Text>
+
+          <Text style={styles.label}>Current Position</Text>
+          <Text style={styles.value}>{formatTime(currentTime)}</Text>
+
+          <View style={styles.trimButtons}>
+            <TouchableOpacity
+              style={styles.trimButton}
+              onPress={markStart}
+              disabled={!videoUri}
+            >
+              <Text style={styles.trimText}>Set Start</Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={styles.trimButton}
+              onPress={markEnd}
+              disabled={!videoUri}
+            >
+              <Text style={styles.trimText}>Set End</Text>
             </TouchableOpacity>
           </View>
 
-          {loading ? (
-            <View style={styles.center}>
-              <ActivityIndicator
-                size="large"
-                color={PURPLE}
-              />
-              <Text style={styles.loadingText}>
-                Loading your videos...
-              </Text>
+          <View style={styles.trimInfo}>
+            <View>
+              <Text style={styles.label}>Start Point</Text>
+              <Text style={styles.value}>{formatTime(trimStart)}</Text>
             </View>
-          ) : videos.length === 0 ? (
-            <View style={styles.empty}>
-              <Text style={styles.emptyIcon}>▣</Text>
-
-              <Text style={styles.emptyTitle}>
-                No Videos Found
-              </Text>
-
-              <Text style={styles.emptySubtitle}>
-                {permission
-                  ? "No videos were found in the accessible gallery."
-                  : "Allow FLEXO to access your phone's video library."}
-              </Text>
-
-              <TouchableOpacity
-                style={styles.button}
-                onPress={loadVideos}
-              >
-                <Text style={styles.buttonText}>
-                  SCAN GALLERY AGAIN
-                </Text>
-              </TouchableOpacity>
+            <View>
+              <Text style={styles.label}>End Point</Text>
+              <Text style={styles.value}>{formatTime(trimEnd)}</Text>
             </View>
-          ) : (
-            <FlatList
-              data={videos}
-              renderItem={renderVideo}
-              keyExtractor={(item) => item.id}
-              contentContainerStyle={styles.list}
-              ListHeaderComponent={
-                <Text style={styles.count}>
-                  {videos.length} VIDEOS FOUND
-                </Text>
-              }
-            />
-          )}
-        </>
-      )}
+          </View>
 
-      <View style={styles.footer}>
-        <Text style={styles.footerText}>
-          FLEXO • CREATE WITHOUT LIMITS
+          <View style={styles.durationBox}>
+            <Text style={styles.label}>Selected Clip Duration</Text>
+            <Text style={styles.durationValue}>
+              {formatTime(selectedDuration)}
+            </Text>
+          </View>
+
+          <TouchableOpacity
+            style={styles.secondaryButton}
+            onPress={resetTrim}
+            disabled={!videoUri}
+          >
+            <Text style={styles.secondaryText}>Reset Trim</Text>
+          </TouchableOpacity>
+
+          <Text style={styles.note}>
+            Trim markers select the clip range. Video export will be added
+            separately.
+          </Text>
+        </View>
+
+        <Text style={styles.footer}>
+          FLEXO VIDEO STUDIO · MADE FOR CREATORS
         </Text>
-      </View>
-    </SafeAreaView>
+      </ScrollView>
+    </View>
   );
 }
 
@@ -242,215 +331,198 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: BG,
   },
-
   header: {
-    padding: 22,
+    paddingTop: 50,
+    paddingBottom: 20,
+    paddingHorizontal: 22,
     borderBottomWidth: 1,
-    borderBottomColor: "#252535",
+    borderBottomColor: "#292938",
   },
-
   logo: {
-    color: WHITE,
-    fontSize: 30,
+    fontSize: 32,
     fontWeight: "900",
-    letterSpacing: 3,
+    color: PURPLE,
+    letterSpacing: 4,
   },
-
   subtitle: {
+    fontSize: 11,
     color: MUTED,
-    fontSize: 10,
     letterSpacing: 3,
     marginTop: 4,
   },
-
-  welcome: {
-    padding: 22,
+  content: {
+    padding: 18,
+    paddingBottom: 40,
   },
-
-  welcomeTitle: {
-    color: WHITE,
-    fontSize: 26,
-    fontWeight: "bold",
-  },
-
-  welcomeSubtitle: {
-    color: MUTED,
-    fontSize: 13,
-    marginTop: 8,
-  },
-
-  galleryHeader: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    alignItems: "center",
-    paddingHorizontal: 22,
-    paddingVertical: 12,
-  },
-
-  sectionTitle: {
-    color: WHITE,
-    fontSize: 12,
-    fontWeight: "bold",
-    letterSpacing: 2,
-  },
-
-  refresh: {
-    color: PURPLE,
-    fontSize: 13,
-  },
-
-  list: {
-    padding: 16,
-    paddingBottom: 30,
-  },
-
-  count: {
-    color: MUTED,
-    fontSize: 11,
-    marginBottom: 12,
-  },
-
-  videoCard: {
+  card: {
     backgroundColor: CARD,
-    borderRadius: 14,
-    padding: 14,
-    marginBottom: 12,
-    flexDirection: "row",
-    alignItems: "center",
+    padding: 16,
+    borderRadius: 18,
+    marginBottom: 18,
+    borderWidth: 1,
+    borderColor: "#292938",
   },
-
-  videoIcon: {
-    width: 52,
-    height: 52,
-    backgroundColor: "#28203B",
-    borderRadius: 12,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-
-  playIcon: {
+  sectionTitle: {
     color: PURPLE,
-    fontSize: 22,
-  },
-
-  videoInfo: {
-    flex: 1,
-    marginLeft: 14,
-  },
-
-  videoTitle: {
-    color: WHITE,
+    fontWeight: "800",
     fontSize: 14,
-    fontWeight: "bold",
+    letterSpacing: 2,
+    marginBottom: 16,
   },
-
-  videoDetails: {
-    color: MUTED,
-    fontSize: 11,
-    marginTop: 6,
-  },
-
-  arrow: {
-    color: PURPLE,
-    fontSize: 26,
-    paddingHorizontal: 6,
-  },
-
-  center: {
-    flex: 1,
-    alignItems: "center",
+  preview: {
+    width: "100%",
+    height: 220,
+    backgroundColor: "#050508",
+    borderRadius: 12,
+    overflow: "hidden",
+    marginBottom: 16,
     justifyContent: "center",
   },
-
-  loadingText: {
-    color: MUTED,
-    marginTop: 14,
+  video: {
+    width: "100%",
+    height: "100%",
   },
-
   empty: {
-    flex: 1,
     alignItems: "center",
     justifyContent: "center",
-    padding: 30,
+    flex: 1,
   },
-
-  emptyIcon: {
+  videoIcon: {
     color: PURPLE,
-    fontSize: 55,
-    marginBottom: 20,
+    fontSize: 40,
+    marginBottom: 12,
   },
-
   emptyTitle: {
     color: WHITE,
-    fontSize: 21,
-    fontWeight: "bold",
+    fontSize: 16,
+    fontWeight: "700",
   },
-
-  emptySubtitle: {
-    color: MUTED,
-    textAlign: "center",
-    marginTop: 12,
-    lineHeight: 22,
-  },
-
-  button: {
-    backgroundColor: PURPLE,
-    paddingHorizontal: 24,
-    paddingVertical: 15,
-    borderRadius: 12,
-    marginTop: 25,
-  },
-
-  buttonText: {
-    color: WHITE,
-    fontWeight: "bold",
-    fontSize: 12,
-  },
-
-  playerContainer: {
-    flex: 1,
-    padding: 18,
-  },
-
-  backButton: {
-    paddingVertical: 15,
-  },
-
-  backText: {
-    color: PURPLE,
-    fontWeight: "bold",
-  },
-
-  player: {
-    width: "100%",
-    height: 250,
-    backgroundColor: "#000000",
-    borderRadius: 14,
-  },
-
-  selectedTitle: {
-    color: WHITE,
-    fontSize: 17,
-    fontWeight: "bold",
-    marginTop: 20,
-  },
-
-  playerSubtitle: {
+  emptyText: {
     color: MUTED,
     fontSize: 12,
     marginTop: 8,
   },
-
-  footer: {
-    padding: 18,
+  loadingOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: "#050508CC",
     alignItems: "center",
-    borderTopWidth: 1,
-    borderTopColor: "#252535",
+    justifyContent: "center",
   },
-
-  footerText: {
+  loadingText: {
+    color: WHITE,
+    marginTop: 12,
+  },
+  primaryButton: {
+    backgroundColor: PURPLE,
+    padding: 16,
+    borderRadius: 12,
+    alignItems: "center",
+  },
+  primaryText: {
+    color: WHITE,
+    fontWeight: "800",
+    fontSize: 15,
+  },
+  secondaryButton: {
+    backgroundColor: "#292938",
+    padding: 13,
+    borderRadius: 10,
+    alignItems: "center",
+    marginTop: 12,
+  },
+  secondaryText: {
+    color: WHITE,
+    fontWeight: "700",
+  },
+  timeRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    marginBottom: 16,
+  },
+  timeText: {
+    color: WHITE,
+    fontWeight: "700",
+    fontSize: 14,
+  },
+  controls: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  controlButton: {
+    backgroundColor: "#292938",
+    padding: 14,
+    borderRadius: 10,
+  },
+  controlText: {
+    color: WHITE,
+    fontWeight: "700",
+  },
+  playButton: {
+    backgroundColor: PURPLE,
+    paddingVertical: 14,
+    paddingHorizontal: 24,
+    borderRadius: 12,
+  },
+  playText: {
+    color: WHITE,
+    fontWeight: "900",
+  },
+  label: {
     color: MUTED,
+    fontSize: 12,
+  },
+  value: {
+    color: WHITE,
+    fontSize: 17,
+    fontWeight: "800",
+    marginTop: 5,
+  },
+  trimButtons: {
+    flexDirection: "row",
+    gap: 12,
+    marginTop: 18,
+  },
+  trimButton: {
+    flex: 1,
+    backgroundColor: PURPLE,
+    padding: 14,
+    borderRadius: 10,
+    alignItems: "center",
+  },
+  trimText: {
+    color: WHITE,
+    fontWeight: "800",
+  },
+  trimInfo: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    marginTop: 22,
+  },
+  durationBox: {
+    backgroundColor: "#252032",
+    padding: 16,
+    borderRadius: 12,
+    marginTop: 22,
+  },
+  durationValue: {
+    color: PURPLE,
+    fontWeight: "900",
+    fontSize: 26,
+    marginTop: 8,
+  },
+  note: {
+    color: MUTED,
+    fontSize: 11,
+    textAlign: "center",
+    marginTop: 18,
+    lineHeight: 17,
+  },
+  footer: {
+    color: MUTED,
+    textAlign: "center",
     fontSize: 10,
     letterSpacing: 2,
+    marginTop: 8,
   },
 });
